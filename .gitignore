@@ -4,14 +4,15 @@
 # Cookies (sensitive)
 cookies.txt
 
-# Build artifacts
-moopicview
+# Build artifacts (root-anchored: a bare `server` pattern would also ignore
+# everything under cmd/server/, including new test files)
+/moopicview
 cmd/server/moopicview
-moopicview-server
-server
+/moopicview-server
+/server
 bin/server
-admin-cli
-admin-cli-static
+/admin-cli
+/admin-cli-static
 *.tar
 frontend/dist/
 

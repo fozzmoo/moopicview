@@ -21,6 +21,7 @@ services:
     environment:
       DATABASE_URL: postgres://moopicview:moopicview123@db:5432/moopicview?sslmode=disable
       CLI_DATABASE_URL: postgres://moopicview:moopicview123@localhost:7432/moopicview?sslmode=disable
+      # REQUIRED (>=32 chars, not a placeholder): server exits at startup otherwise
       JWT_SECRET: change-this-to-a-long-random-secret-32-chars-min
       GOOGLE_CLIENT_ID: your-google-oauth-client-id
       GOOGLE_CLIENT_SECRET: your-google-oauth-client-secret

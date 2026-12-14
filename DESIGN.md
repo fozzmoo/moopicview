@@ -546,6 +546,13 @@ cd frontend && npm run test
 - CSP, XSS protection in React
 - Caddy on `lok` provides HTTPS, rate limiting, and optional access controls
 
+**Implemented Phase 0 hardening (internet-facing):**
+- `JWT_SECRET` is required from the environment (>=32 chars; startup fails fast on missing/placeholder/legacy hard-coded values — there is no default secret in code)
+- Cookie-only sessions: one httpOnly `token` cookie (Secure inferred from TLS/`X-Forwarded-Proto`, overridable via `COOKIE_SECURE`) for both password and Google login; tokens are never returned in response JSON or stored in `localStorage`; `GET /api/auth/me` supplies the current user to the SPA
+- Per-IP rate limiting on login (10/min), password reset (5/min), request-access (5/min), and change-password; `Retry-After` on 429
+- Password-reset tokens stored as SHA-256 digests (raw token only ever sent by email); minimum password length 12 on all set/change paths; uniform "Invalid credentials" for unknown/wrong-password/unapproved logins (no account-state leak)
+- Request body caps (64 KiB JSON on auth/admin endpoints, 1 MiB global backstop) and security headers (`Content-Security-Policy`, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`); photo and thumbnail responses send `Cache-Control: private, no-store`
+
 ## 11. Networking & Infrastructure
 
 **Hosts:**

@@ -31,8 +31,8 @@ export default function ResetPassword() {
       return;
     }
 
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters');
+    if (password.length < 12) {
+      setError('Password must be at least 12 characters');
       return;
     }
 
@@ -99,8 +99,9 @@ export default function ResetPassword() {
                     onChange={(e) => setPassword(e.target.value)}
                     className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-violet-500"
                     required
-                    minLength={6}
+                    minLength={12}
                   />
+                  <p className="text-xs text-zinc-500 mt-1">At least 12 characters.</p>
                 </div>
                 <div>
                   <label htmlFor="confirmPassword" className="block text-sm text-zinc-400 mb-2">
@@ -113,7 +114,7 @@ export default function ResetPassword() {
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-violet-500"
                     required
-                    minLength={6}
+                    minLength={12}
                   />
                 </div>
                 {error && <div className="text-red-400 text-sm p-3 bg-red-950/50 rounded-lg">{error}</div>}

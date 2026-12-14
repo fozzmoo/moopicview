@@ -19,6 +19,14 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// setTestGlobals assigns the package-level globals handlers depend on.
+// setupTestDB's local variable shadows the global `db`, so without this
+// every handler test panics on a nil global.
+func setTestGlobals(d *sql.DB) {
+	db = d
+	jwtSecret = []byte("test-only-jwt-secret-for-handler-tests-0123456789")
+}
+
 // Setup test database
 func setupTestDB(t *testing.T) *sql.DB {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
@@ -140,6 +148,7 @@ func setupTestDB(t *testing.T) *sql.DB {
 		t.Fatalf("Failed to insert test user: %v", err)
 	}
 
+	setTestGlobals(db)
 	return db
 }
 
@@ -186,13 +195,25 @@ func TestLoginHandler(t *testing.T) {
 		t.Fatalf("Failed to parse response: %v", err)
 	}
 
-	if _, ok := response["token"]; !ok {
-		t.Error("Expected token in response")
+	// Cookie-only session: token must NOT be in the body, only the cookie.
+	if _, ok := response["token"]; ok {
+		t.Error("Token must not be returned in response body")
+	}
+	var tokenCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "token" {
+			tokenCookie = c
+		}
+	}
+	if tokenCookie == nil || tokenCookie.Value == "" {
+		t.Fatal("Expected token cookie")
+	}
+	if !tokenCookie.HttpOnly {
+		t.Error("Token cookie must be HttpOnly")
 	}
 
 	// Verify token is valid
-	tokenString := response["token"]
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+	token, err := jwt.Parse(tokenCookie.Value, func(token *jwt.Token) (interface{}, error) {
 		return jwtSecret, nil
 	})
 	if err != nil || !token.Valid {
@@ -400,7 +421,7 @@ func TestAdminCreateUserHandler(t *testing.T) {
 		"first_name": "John",
 		"last_name":  "Doe",
 		"email":      "john.doe@example.com",
-		"password":   "password123",
+		"password":   "password1234",
 	}
 	body, _ := json.Marshal(reqData)
 	req := httptest.NewRequest("POST", "/api/admin/users", bytes.NewReader(body))
@@ -436,7 +457,7 @@ func TestAdminCreateUserHandler(t *testing.T) {
 		"first_name": "Jane",
 		"last_name":  "Doe",
 		"email":      "john.doe@example.com",
-		"password":   "password123",
+		"password":   "password1234",
 	}
 	body2, _ := json.Marshal(reqData2)
 	req2 := httptest.NewRequest("POST", "/api/admin/users", bytes.NewReader(body2))
@@ -485,7 +506,7 @@ func TestAdminCreateUserHandler(t *testing.T) {
 		"first_name": "Admin",
 		"last_name":  "User",
 		"email":      "adminuser@example.com",
-		"password":   "password123",
+		"password":   "password1234",
 		"is_admin":   true,
 	}
 	body5, _ := json.Marshal(reqData5)
@@ -706,7 +727,7 @@ func TestPhotoContentHandler(t *testing.T) {
 
 	// Use a file path that exists in the container's mounted volume
 	testImagePath := "/opt/mooview/digital/2025/20250704/P2430777.JPG"
-	
+
 	// Verify the file exists
 	if _, err := os.Stat(testImagePath); os.IsNotExist(err) {
 		t.Skip("Test file not found, skipping test")
@@ -804,7 +825,7 @@ func TestPhotoThumbnailHandler(t *testing.T) {
 
 	// Use a file path that exists in the container's mounted volume
 	testImagePath := "/opt/mooview/digital/2025/20250704/P2430777.JPG"
-	
+
 	// Verify the file exists
 	if _, err := os.Stat(testImagePath); os.IsNotExist(err) {
 		t.Skip("Test file not found, skipping test")
@@ -978,7 +999,7 @@ func TestPhotoTagsHandler(t *testing.T) {
 
 	// Insert test photo
 	var photoID int
-	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id", 
+	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id",
 		"/test/photo.jpg", "photo.jpg", "test").Scan(&photoID)
 	if err != nil {
 		t.Fatalf("Failed to insert test photo: %v", err)
@@ -1234,7 +1255,7 @@ func TestAddPhotoTagHandler(t *testing.T) {
 
 	// Insert test photo
 	var photoID int
-	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id", 
+	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id",
 		"/test/photo.jpg", "photo.jpg", "test").Scan(&photoID)
 	if err != nil {
 		t.Fatalf("Failed to insert test photo: %v", err)
@@ -1319,7 +1340,7 @@ func TestRemovePhotoTagHandler(t *testing.T) {
 
 	// Insert test photo
 	var photoID int
-	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id", 
+	err := db.QueryRow("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3) RETURNING id",
 		"/test/photo.jpg", "photo.jpg", "test").Scan(&photoID)
 	if err != nil {
 		t.Fatalf("Failed to insert test photo: %v", err)
@@ -1528,7 +1549,7 @@ func TestAdminDeleteTagHandler(t *testing.T) {
 	}
 
 	// Insert a photo and link it to the tag
-	_, err = testDB.Exec("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3)", 
+	_, err = testDB.Exec("INSERT INTO photos (filepath, filename, collection) VALUES ($1, $2, $3)",
 		"/tmp/test/photo.jpg", "photo.jpg", "digital")
 	if err != nil {
 		t.Fatalf("Failed to insert test photo: %v", err)

@@ -83,7 +83,7 @@ To access protected routes (like `/photo/{id}`), you must be logged in. The appl
 
 1. Navigate to http://localhost:8787/login
 2. Enter your admin email and password
-3. The JWT token will be stored in localStorage and used for subsequent API requests
+3. On successful login the server sets an httpOnly session cookie (`token`); the browser sends it automatically on subsequent API requests. No token is stored in localStorage or returned in response bodies. The frontend learns the current user from `GET /api/auth/me`.
 
 **Note**: The thumbnail endpoint (`/thumbnails/{id}`) is public and doesn't require authentication. The full image endpoint (`/api/photos/{id}/content`) and photo view page (`/photo/{id}`) require authentication.
 

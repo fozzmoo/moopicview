@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -26,17 +29,32 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/mux"
 	"github.com/joho/godotenv"
+	_ "github.com/lib/pq"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/robfig/cron/v3"
 	"github.com/rwcarlsen/goexif/exif"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
-	_ "github.com/lib/pq"
 )
 
 var cliMode = false
-var jwtSecret = []byte("supersecret123changeinprod")
+
+// jwtSecret is loaded from the JWT_SECRET environment variable at startup
+// (see loadJWTSecret). There is deliberately no default value: a hard-coded
+// fallback secret would let anyone with the source forge admin tokens.
+var jwtSecret []byte
+
+const (
+	authCookieName       = "token"
+	minPasswordLength    = 12
+	minJWTSecretLength   = 32
+	maxJSONBodyBytes     = 64 << 10 // 64 KiB for JSON auth/admin endpoints
+	maxRequestBodyBytes  = 1 << 20  // 1 MiB global request-body ceiling
+	legacyJWTSecret      = "supersecret123changeinprod"
+	jwtSecretPlaceholder = "change-this-to-a-long-random-secret-32-chars-min"
+)
+
 var logLevel = "info"
 var p = bluemonday.UGCPolicy()
 
@@ -44,14 +62,193 @@ var p = bluemonday.UGCPolicy()
 func sanitizeHTML(input string) string {
 	// Use bluemonday to sanitize HTML
 	sanitized := p.Sanitize(input)
-	
+
 	// Also trim whitespace and limit length
 	sanitized = strings.TrimSpace(sanitized)
 	if len(sanitized) > 10000 {
 		sanitized = sanitized[:10000]
 	}
-	
+
 	return sanitized
+}
+
+// loadJWTSecret reads and validates the JWT signing secret from the
+// environment. Startup fails fast if it is missing, too short, still the
+// legacy hard-coded default, or an untouched placeholder from .env.example.
+func loadJWTSecret() error {
+	secret := os.Getenv("JWT_SECRET")
+	switch {
+	case secret == "":
+		return errors.New("JWT_SECRET environment variable is required")
+	case secret == legacyJWTSecret || secret == jwtSecretPlaceholder:
+		return errors.New("JWT_SECRET is set to a known placeholder value; generate a long random secret")
+	case len(secret) < minJWTSecretLength:
+		return fmt.Errorf("JWT_SECRET must be at least %d characters", minJWTSecretLength)
+	}
+	jwtSecret = []byte(secret)
+	return nil
+}
+
+// authCookieSecure reports whether the auth cookie should carry the Secure
+// attribute. COOKIE_SECURE=true/false overrides; otherwise Secure is on for
+// TLS requests or when the reverse proxy reports X-Forwarded-Proto: https.
+func authCookieSecure(r *http.Request) bool {
+	if v := os.Getenv("COOKIE_SECURE"); v != "" {
+		return v == "true" || v == "1"
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func setAuthCookie(w http.ResponseWriter, r *http.Request, tokenString string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    tokenString,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   authCookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   86400,
+	})
+}
+
+func clearAuthCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   authCookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+}
+
+// decodeJSONBody decodes a JSON request body capped at maxJSONBodyBytes.
+// On failure it writes the response (413 for oversized, 400 otherwise) and
+// returns false.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid input", http.StatusBadRequest)
+		}
+		return false
+	}
+	return true
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "+
+				"script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// maxBytesMiddleware caps every request body at limit bytes as a backstop
+// behind the tighter per-endpoint JSON cap.
+func maxBytesMiddleware(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// clientIP returns the originating client IP for rate-limit keys. Behind
+// the trusted reverse proxy (Caddy on lok) the LAST X-Forwarded-For entry
+// is the one the proxy itself observed; earlier entries can be spoofed by
+// the client and must not be used as the rate-limit key.
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+			return last
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// rateLimiter is a small in-memory fixed-window limiter keyed by client IP.
+// It is intentionally dependency-free; the app is a single instance.
+type rateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	limit    int
+	window   time.Duration
+	now      func() time.Time
+}
+
+func newRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{
+		attempts: make(map[string][]time.Time),
+		limit:    limit,
+		window:   window,
+		now:      time.Now,
+	}
+}
+
+func (l *rateLimiter) allow(key string) bool {
+	now := l.now()
+	cutoff := now.Add(-l.window)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := l.attempts[key][:0]
+	for _, ts := range l.attempts[key] {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= l.limit {
+		l.attempts[key] = kept
+		return false
+	}
+	l.attempts[key] = append(kept, now)
+	return true
+}
+
+func (l *rateLimiter) handler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !l.allow(clientIP(r)) {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(l.window.Seconds())))
+			http.Error(w, "Too many attempts, please try again later", http.StatusTooManyRequests)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// hashResetToken returns the SHA-256 hex digest stored in the database in
+// place of a raw password-reset token, so a database leak does not leak
+// usable tokens.
+func hashResetToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
+func storeResetToken(userID int, rawToken string) error {
+	_, err := db.Exec(`
+		INSERT INTO password_resets (user_id, token, expires_at)
+		VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '24 hours')
+	`, userID, hashResetToken(rawToken))
+	return err
 }
 
 // OAuth2 configuration
@@ -60,7 +257,7 @@ var oauthConfig *oauth2.Config
 func initOAuth() {
 	clientID := os.Getenv("GOOGLE_CLIENT_ID")
 	clientSecret := os.Getenv("GOOGLE_CLIENT_SECRET")
-	
+
 	if clientID == "" || clientID == "your-google-oauth-client-id" {
 		log.Printf("Warning: GOOGLE_CLIENT_ID not set, Google OAuth will not work. Set it in .env file.")
 		return
@@ -98,7 +295,7 @@ func initOAuth() {
 		},
 		Endpoint: google.Endpoint,
 	}
-	
+
 	log.Printf("Google OAuth configured with redirect URL: %s", redirectURL)
 }
 
@@ -158,75 +355,75 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-// isAdminMiddleware checks if the requesting user is an admin
-func isAdminMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Get the JWT token from the Authorization header
-		tokenString := r.Header.Get("Authorization")
-		if tokenString == "" {
-			http.Error(w, "Unauthorized: No token provided", http.StatusUnauthorized)
-			return
-		}
-		tokenString = strings.TrimPrefix(tokenString, "Bearer ")
-
-		// Parse the token
-		token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
-		})
-		if err != nil || !token.Valid {
-			http.Error(w, "Unauthorized: Invalid token", http.StatusUnauthorized)
-			return
-		}
-
-		claims, ok := token.Claims.(*Claims)
-		if !ok {
-			http.Error(w, "Unauthorized: Invalid token claims", http.StatusUnauthorized)
-			return
-		}
-
-		// Check if user is admin
-
-		var role string
-		err = db.QueryRow("SELECT role FROM users WHERE email = $1", claims.Email).Scan(&role)
-		if err != nil {
-			http.Error(w, "Unauthorized: User not found", http.StatusUnauthorized)
-			return
-		}
-
-		if role != "admin" {
-			http.Error(w, "Forbidden: Admin access required", http.StatusForbidden)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
-}
-
-// authMiddleware checks if the requesting user is authenticated (any role)
-// extractToken gets the JWT from the Authorization header or the token cookie
+// extractToken gets the JWT from the Authorization header or the token cookie.
+// The browser app is cookie-only; the header path remains for API clients.
 func extractToken(r *http.Request) string {
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		return strings.TrimPrefix(auth, "Bearer ")
 	}
-	if cookie, err := r.Cookie("token"); err == nil {
+	if cookie, err := r.Cookie(authCookieName); err == nil {
 		return cookie.Value
 	}
 	return ""
+}
+
+// parseAuthToken validates the request's JWT and returns its claims.
+func parseAuthToken(r *http.Request) (*Claims, error) {
+	tokenString := extractToken(r)
+	if tokenString == "" {
+		return nil, errors.New("no token provided")
+	}
+	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
+		return jwtSecret, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	claims, ok := token.Claims.(*Claims)
+	if !ok || !token.Valid {
+		return nil, errors.New("invalid token claims")
+	}
+	return claims, nil
+}
+
+// isAdminMiddleware checks if the requesting user is an admin. When mounted
+// behind authMiddleware (the normal wiring) it reuses the role already loaded
+// into the request context instead of re-parsing the token and re-querying.
+func isAdminMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if role, ok := r.Context().Value("user_role").(string); ok {
+			if role != "admin" {
+				http.Error(w, "Forbidden: Admin access required", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// Standalone fallback (no authMiddleware upstream).
+		claims, err := parseAuthToken(r)
+		if err != nil {
+			http.Error(w, "Unauthorized: Invalid token", http.StatusUnauthorized)
+			return
+		}
+		var role string
+		if err := db.QueryRow("SELECT role FROM users WHERE email = $1", claims.Email).Scan(&role); err != nil {
+			http.Error(w, "Unauthorized: User not found", http.StatusUnauthorized)
+			return
+		}
+		if role != "admin" {
+			http.Error(w, "Forbidden: Admin access required", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // spaAuthMiddleware checks authentication for SPA page loads.
 // Redirects to /login if not authenticated.
 func spaAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tokenString := extractToken(r)
-		if tokenString == "" {
-			http.Redirect(w, r, "/login", http.StatusFound)
-			return
-		}
-		token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
-		})
-		if err != nil || !token.Valid {
+		if _, err := parseAuthToken(r); err != nil {
 			http.Redirect(w, r, "/login", http.StatusFound)
 			return
 		}
@@ -236,38 +433,23 @@ func spaAuthMiddleware(next http.Handler) http.Handler {
 
 func authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tokenString := extractToken(r)
-		if tokenString == "" {
-			http.Error(w, "Unauthorized: No token provided", http.StatusUnauthorized)
-			return
-		}
-
-		// Parse the token
-		token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-			return jwtSecret, nil
-		})
-		if err != nil || !token.Valid {
+		claims, err := parseAuthToken(r)
+		if err != nil {
 			http.Error(w, "Unauthorized: Invalid token", http.StatusUnauthorized)
 			return
 		}
 
-		claims, ok := token.Claims.(*Claims)
-		if !ok {
-			http.Error(w, "Unauthorized: Invalid token claims", http.StatusUnauthorized)
-			return
-		}
-
-		// Get user ID from database
-
+		// Resolve the user (and role, for isAdminMiddleware) in one query.
 		var userID int
-		err = db.QueryRow("SELECT id FROM users WHERE email = $1", claims.Email).Scan(&userID)
+		var role string
+		err = db.QueryRow("SELECT id, role FROM users WHERE email = $1", claims.Email).Scan(&userID, &role)
 		if err != nil {
 			http.Error(w, "Unauthorized: User not found", http.StatusUnauthorized)
 			return
 		}
 
-		// Add user ID to context
 		ctx := context.WithValue(r.Context(), "user_id", userID)
+		ctx = context.WithValue(ctx, "user_role", role)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -283,6 +465,11 @@ func main() {
 		cliMode = true
 		scanPhotos()
 		return
+	}
+
+	// Fail fast on auth configuration: no secret, no serving.
+	if err := loadJWTSecret(); err != nil {
+		log.Fatalf("Configuration error: %v", err)
 	}
 
 	// Initialize shared database connection pool
@@ -307,20 +494,26 @@ func main() {
 
 	r := mux.NewRouter()
 
+	// Rate limiters for credential-bearing endpoints (per client IP).
+	loginLimiter := newRateLimiter(10, time.Minute)
+	resetLimiter := newRateLimiter(5, time.Minute)
+	requestLimiter := newRateLimiter(5, time.Minute)
+
 	// Public API routes (no auth required)
 	publicAPI := r.PathPrefix("/api").Subrouter()
-	publicAPI.HandleFunc("/auth/login", loginHandler).Methods("POST")
+	publicAPI.HandleFunc("/auth/login", loginLimiter.handler(loginHandler)).Methods("POST")
 	publicAPI.HandleFunc("/auth/logout", logoutHandler).Methods("POST")
 	publicAPI.HandleFunc("/auth/google", googleAuthHandler).Methods("GET")
 	publicAPI.HandleFunc("/auth/google/callback", googleAuthCallbackHandler).Methods("GET")
-	publicAPI.HandleFunc("/auth/request-access", requestAccessHandler).Methods("POST")
-	publicAPI.HandleFunc("/auth/change-password", changePasswordHandler).Methods("POST")
-	publicAPI.HandleFunc("/auth/reset-password", passwordResetHandler).Methods("POST")
+	publicAPI.HandleFunc("/auth/request-access", requestLimiter.handler(requestAccessHandler)).Methods("POST")
+	publicAPI.HandleFunc("/auth/reset-password", resetLimiter.handler(passwordResetHandler)).Methods("POST")
 	publicAPI.HandleFunc("/health", healthHandler).Methods("GET")
 
 	// All other API routes require authentication
 	authAPI := r.PathPrefix("/api").Subrouter()
 	authAPI.Use(authMiddleware)
+	authAPI.HandleFunc("/auth/me", meHandler).Methods("GET")
+	authAPI.HandleFunc("/auth/change-password", loginLimiter.handler(changePasswordHandler)).Methods("POST")
 	authAPI.HandleFunc("/photos", photosHandler).Methods("GET")
 	authAPI.HandleFunc("/photos/{id}", photoHandler).Methods("GET")
 	authAPI.HandleFunc("/photos/{id}/content", photoContentHandler).Methods("GET")
@@ -393,7 +586,8 @@ func main() {
 	c.Start()
 	defer c.Stop()
 
-	log.Fatal(http.ListenAndServe(port, loggingMiddleware(r)))
+	handler := loggingMiddleware(securityHeadersMiddleware(maxBytesMiddleware(maxRequestBodyBytes)(r)))
+	log.Fatal(http.ListenAndServe(port, handler))
 }
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -407,11 +601,9 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&creds); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, &creds) {
 		return
 	}
-
 
 	var user struct {
 		ID           int
@@ -426,8 +618,10 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Uniform failure for unknown user, wrong password, or unapproved
+	// account: never reveal account state to an unauthenticated caller.
 	if !user.Approved {
-		http.Error(w, "Account not approved", http.StatusUnauthorized)
+		http.Error(w, "Invalid credentials", http.StatusUnauthorized)
 		return
 	}
 
@@ -445,32 +639,46 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 	})
 	tokenString, _ := token.SignedString(jwtSecret)
 
-	// Set JWT as httpOnly cookie for SPA page loads
-	http.SetCookie(w, &http.Cookie{
-		Name:     "token",
-		Value:    tokenString,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   86400,
-	})
+	// Cookie-only session: the token is never returned in the body, so no
+	// client-side script storage is involved anywhere.
+	setAuthCookie(w, r, tokenString)
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"token": tokenString})
+	json.NewEncoder(w).Encode(map[string]string{"status": "logged in"})
 	log.Printf("User logged in: %s", creds.Email)
 }
 
 func logoutHandler(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     "token",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
+	clearAuthCookie(w, r)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "logged out"})
 	log.Printf("User logged out")
+}
+
+// meHandler returns the authenticated user's profile. The frontend uses it
+// to learn who is logged in (the session cookie is httpOnly, so the client
+// cannot read the token itself).
+func meHandler(w http.ResponseWriter, r *http.Request) {
+	userID, ok := r.Context().Value("user_id").(int)
+	if !ok {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	var email, name, role string
+	var approved bool
+	err := db.QueryRow("SELECT email, name, role, approved FROM users WHERE id = $1", userID).Scan(&email, &name, &role, &approved)
+	if err != nil || !approved {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"id":       userID,
+		"email":    email,
+		"name":     name,
+		"role":     role,
+		"approved": approved,
+	})
 }
 
 func googleAuthHandler(w http.ResponseWriter, r *http.Request) {
@@ -494,7 +702,8 @@ func googleAuthHandler(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   300, // 5 minutes
 		HttpOnly: true,
-		Secure:   false, // Set to true in production
+		Secure:   authCookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
 	})
 
 	url := oauthConfig.AuthCodeURL(state)
@@ -587,9 +796,9 @@ func googleAuthCallbackHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Check if user is approved
+	// Check if user is approved (uniform message: no account-state leak)
 	if !existingUser.Approved {
-		http.Error(w, "Account not approved. Please wait for admin approval.", http.StatusUnauthorized)
+		http.Error(w, "Invalid credentials", http.StatusUnauthorized)
 		return
 	}
 
@@ -603,15 +812,8 @@ func googleAuthCallbackHandler(w http.ResponseWriter, r *http.Request) {
 	})
 	tokenString, _ := tokenStr.SignedString(jwtSecret)
 
-	// Set JWT in http-only cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "jwt",
-		Value:    tokenString,
-		Path:     "/",
-		MaxAge:   24 * 60 * 60, // 24 hours
-		HttpOnly: true,
-		Secure:   false, // Set to true in production
-	})
+	// Same cookie as password login (name + attributes via setAuthCookie).
+	setAuthCookie(w, r, tokenString)
 
 	// Redirect to collections page
 	http.Redirect(w, r, "/collections", http.StatusFound)
@@ -728,7 +930,6 @@ func collectionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	rootEntries := strings.Split(rootsStr, ",")
 
-
 	collections := make([]map[string]interface{}, 0)
 	for _, entry := range rootEntries {
 		entry = strings.TrimSpace(entry)
@@ -766,10 +967,10 @@ func collectionsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		collections = append(collections, map[string]interface{}{
-			"id":   folderID,
-			"path": path,
-			"name": name,
-			"type": collectionType,
+			"id":    folderID,
+			"path":  path,
+			"name":  name,
+			"type":  collectionType,
 			"count": count,
 		})
 	}
@@ -778,8 +979,6 @@ func collectionsHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(collections)
 }
 
-
-
 func requestAccessHandler(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var req struct {
@@ -787,8 +986,7 @@ func requestAccessHandler(w http.ResponseWriter, r *http.Request) {
 		Name    string `json:"name"`
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -797,7 +995,6 @@ func requestAccessHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Email and name are required", http.StatusBadRequest)
 		return
 	}
-
 
 	// Check if user already exists
 	var existingUser int
@@ -831,43 +1028,31 @@ func requestAccessHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "request submitted"})
 }
 
+// changePasswordHandler changes the authenticated user's password. It is
+// mounted behind authMiddleware, which supplies user_id in the context —
+// no hand-rolled token parsing here.
 func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
-	var err error
-	tokenString := r.Header.Get("Authorization")
-	if tokenString == "" {
+	userID, ok := r.Context().Value("user_id").(int)
+	if !ok {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	tokenString = strings.TrimPrefix(tokenString, "Bearer ")
-
-	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
-		return jwtSecret, nil
-	})
-	if err != nil || !token.Valid {
-		http.Error(w, "Invalid token", http.StatusUnauthorized)
-		return
-	}
-
-	claims := token.Claims.(*Claims)
-	email := claims.Email
 
 	var req struct {
 		OldPassword string `json:"oldPassword"`
 		NewPassword string `json:"newPassword"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://moopicview:moopicview123@localhost:5432/moopicview?sslmode=disable"
+	if len(req.NewPassword) < minPasswordLength {
+		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
+		return
 	}
 
-
 	var storedHash string
-	err = db.QueryRow("SELECT password_hash FROM users WHERE email = $1", email).Scan(&storedHash)
+	err := db.QueryRow("SELECT password_hash FROM users WHERE id = $1", userID).Scan(&storedHash)
 	if err != nil {
 		http.Error(w, "User not found", http.StatusNotFound)
 		return
@@ -878,25 +1063,29 @@ func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	newHash, _ := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
-	_, err = db.Exec("UPDATE users SET password_hash = $1 WHERE email = $2", newHash, email)
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		http.Error(w, "Update failed", http.StatusInternalServerError)
 		return
 	}
+	if _, err := db.Exec("UPDATE users SET password_hash = $1 WHERE id = $2", newHash, userID); err != nil {
+		http.Error(w, "Update failed", http.StatusInternalServerError)
+		return
+	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]string{"status": "password updated"})
 }
 
 type pendingPhoto struct {
-	filepath     string
-	filename     string
-	collection   string
-	folderID     int
-	photoDate    sql.NullString
+	filepath      string
+	filename      string
+	collection    string
+	folderID      int
+	photoDate     sql.NullString
 	datePrecision string
-	dateSource   string
+	dateSource    string
 }
 
 func nullStringToInterface(n sql.NullString) interface{} {
@@ -1038,7 +1227,7 @@ func scanRoot(entry string) {
 
 			// Determine folder path and ID
 			dirPath := filepath.Dir(fullPath)
-			
+
 			// Check folder ID cache first
 			folderID, cached := folderIDCache[dirPath]
 			if !cached {
@@ -1054,7 +1243,7 @@ func scanRoot(entry string) {
 				}
 				folderIDCache[dirPath] = folderID
 				folderExistsCache[dirPath] = true
-				
+
 				// Insert all parent directories recursively (for folder navigation)
 				currentPath := filepath.Dir(dirPath)
 				for {
@@ -1065,7 +1254,7 @@ func scanRoot(entry string) {
 						break
 					}
 					parentPath := filepath.Dir(currentPath)
-					
+
 					_, err = db.Exec(`
 						INSERT INTO folders (path, name, parent_path, collection_type)
 						VALUES ($1, $2, $3, $4)
@@ -1075,7 +1264,7 @@ func scanRoot(entry string) {
 						log.Printf("Error inserting parent folder %s: %v", currentPath, err)
 					}
 					folderExistsCache[currentPath] = true
-					
+
 					currentPath = parentPath
 				}
 			}
@@ -1240,7 +1429,6 @@ func photoContentHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	var filepathStr string
 	err := db.QueryRow("SELECT filepath FROM photos WHERE id = $1", id).Scan(&filepathStr)
 	if err != nil {
@@ -1260,6 +1448,8 @@ func photoContentHandler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("Content-Type", "image/jpeg")
 	}
+	// Authenticated photo bytes must never land in a shared/browser cache.
+	w.Header().Set("Cache-Control", "private, no-store")
 
 	io.Copy(w, file)
 }
@@ -1288,54 +1478,57 @@ func photoThumbnailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-		// Generate cache filename (replace path separators with underscores)
-		cacheFilename := strings.ReplaceAll(strings.TrimPrefix(filepathStr, "/"), "/", "_")
-		cachePath := filepath.Join(cacheDir, cacheFilename+".jpg")
+	// Generate cache filename (replace path separators with underscores)
+	cacheFilename := strings.ReplaceAll(strings.TrimPrefix(filepathStr, "/"), "/", "_")
+	cachePath := filepath.Join(cacheDir, cacheFilename+".jpg")
 
-		// Check if thumbnail already exists
-		if _, err := os.Stat(cachePath); os.IsNotExist(err) {
-			// Thumbnail doesn't exist, generate it
-			img, err := imaging.Open(filepathStr)
-			if err != nil {
-				http.Error(w, "Failed to open image", http.StatusInternalServerError)
-				return
-			}
-
-			// Try to read EXIF orientation (only for larger files)
-			var orientationVal int
-			file, err := os.Open(filepathStr)
-			if err == nil {
-				if info, err := file.Stat(); err == nil && info.Size() > 100000 {
-					exifData, err := exif.Decode(file)
-					if err == nil {
-						orientation, err := exifData.Get(exif.Orientation)
-						if err == nil {
-							orientationVal, _ = orientation.Int(0)
-						}
-					}
-				}
-				file.Close()
-			}
-
-			// Apply orientation if needed
-			switch orientationVal {
-			case 3: img = imaging.Rotate180(img)
-			case 6: img = imaging.Rotate270(img)
-			case 8: img = imaging.Rotate90(img)
-			}
-
-			// Resize using faster Box filter
-			thumbnail := imaging.Resize(img, 300, 0, imaging.Box)
-
-			// Save thumbnail
-			err = imaging.Save(thumbnail, cachePath)
-			if err != nil {
-				http.Error(w, "Failed to save thumbnail", http.StatusInternalServerError)
-				return
-			}
+	// Check if thumbnail already exists
+	if _, err := os.Stat(cachePath); os.IsNotExist(err) {
+		// Thumbnail doesn't exist, generate it
+		img, err := imaging.Open(filepathStr)
+		if err != nil {
+			http.Error(w, "Failed to open image", http.StatusInternalServerError)
+			return
 		}
 
-		// Serve the thumbnail
+		// Try to read EXIF orientation (only for larger files)
+		var orientationVal int
+		file, err := os.Open(filepathStr)
+		if err == nil {
+			if info, err := file.Stat(); err == nil && info.Size() > 100000 {
+				exifData, err := exif.Decode(file)
+				if err == nil {
+					orientation, err := exifData.Get(exif.Orientation)
+					if err == nil {
+						orientationVal, _ = orientation.Int(0)
+					}
+				}
+			}
+			file.Close()
+		}
+
+		// Apply orientation if needed
+		switch orientationVal {
+		case 3:
+			img = imaging.Rotate180(img)
+		case 6:
+			img = imaging.Rotate270(img)
+		case 8:
+			img = imaging.Rotate90(img)
+		}
+
+		// Resize using faster Box filter
+		thumbnail := imaging.Resize(img, 300, 0, imaging.Box)
+
+		// Save thumbnail
+		err = imaging.Save(thumbnail, cachePath)
+		if err != nil {
+			http.Error(w, "Failed to save thumbnail", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	// Serve the thumbnail
 	file, err := os.Open(cachePath)
 	if err != nil {
 		http.Error(w, "File error", http.StatusInternalServerError)
@@ -1344,12 +1537,13 @@ func photoThumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	w.Header().Set("Content-Type", "image/jpeg")
-	
+	w.Header().Set("Cache-Control", "private, no-store")
+
 	// Handle HEAD requests (return only headers, no body)
 	if r.Method == "HEAD" {
 		return
 	}
-	
+
 	io.Copy(w, file)
 }
 
@@ -1541,33 +1735,32 @@ func photoHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
-   	var photo struct {
-   		ID             int      `json:"id"`
-   		Filepath       string   `json:"filepath"`
-   		Filename       string   `json:"filename"`
-   		FolderID       *int     `json:"folder_id"`
-   		FolderName     *string  `json:"folder_name"`
-   		Description    string   `json:"description"`
-   		Collection     string   `json:"collection"`
-   		PhotoDate      *string  `json:"photo_date"`
-   		DatePrecision  *string  `json:"date_precision"`
-   		DateSource     *string  `json:"date_source"`
-   		ContentURL     string   `json:"content_url"`
-   		PrevPhotoID    *int     `json:"prev_photo_id"`
-   		NextPhotoID    *int     `json:"next_photo_id"`
-   	}
-   	err := db.QueryRow(`
+	var photo struct {
+		ID            int     `json:"id"`
+		Filepath      string  `json:"filepath"`
+		Filename      string  `json:"filename"`
+		FolderID      *int    `json:"folder_id"`
+		FolderName    *string `json:"folder_name"`
+		Description   string  `json:"description"`
+		Collection    string  `json:"collection"`
+		PhotoDate     *string `json:"photo_date"`
+		DatePrecision *string `json:"date_precision"`
+		DateSource    *string `json:"date_source"`
+		ContentURL    string  `json:"content_url"`
+		PrevPhotoID   *int    `json:"prev_photo_id"`
+		NextPhotoID   *int    `json:"next_photo_id"`
+	}
+	err := db.QueryRow(`
    		SELECT p.id, p.filepath, p.filename, p.folder_id, f.name, p.description, p.collection, p.photo_date::text, p.date_precision, p.date_source
    		FROM photos p
    		LEFT JOIN folders f ON p.folder_id = f.id
    		WHERE p.id = $1
    	`, id).Scan(&photo.ID, &photo.Filepath, &photo.Filename, &photo.FolderID, &photo.FolderName, &photo.Description, &photo.Collection, &photo.PhotoDate, &photo.DatePrecision, &photo.DateSource)
-   	if err != nil {
-   		http.Error(w, "Photo not found", http.StatusNotFound)
-   		return
-   	}
-   	photo.ContentURL = fmt.Sprintf("/api/photos/%d/content", photo.ID)
+	if err != nil {
+		http.Error(w, "Photo not found", http.StatusNotFound)
+		return
+	}
+	photo.ContentURL = fmt.Sprintf("/api/photos/%d/content", photo.ID)
 
 	// Build file info string
 	fileInfo := getFileInfo(photo.Filepath)
@@ -1584,13 +1777,13 @@ func photoHandler(w http.ResponseWriter, r *http.Request) {
 			// Build breadcrumb path from root to current
 			currentPath := folderPath
 			parentPaths := []map[string]interface{}{}
-			
+
 			for {
 				parentPath := filepath.Dir(currentPath)
 				if parentPath == "/" || parentPath == "." || parentPath == currentPath {
 					break
 				}
-				
+
 				var parentFolder struct {
 					ID   int    `json:"id"`
 					Name string `json:"name"`
@@ -1605,17 +1798,17 @@ func photoHandler(w http.ResponseWriter, r *http.Request) {
 					// Parent folder not found
 					break
 				}
-				
+
 				parentPaths = append([]map[string]interface{}{
 					{"id": parentFolder.ID, "name": parentFolder.Name, "path": parentFolder.Path},
 				}, parentPaths...)
-				
+
 				currentPath = parentPath
 			}
-			
+
 			// Add parent paths to breadcrumbs
 			breadcrumbs = append(breadcrumbs, parentPaths...)
-			
+
 			// Add current folder (the photo's folder) at the end
 			var photoFolder struct {
 				ID   int    `json:"id"`
@@ -1711,20 +1904,20 @@ func photoHandler(w http.ResponseWriter, r *http.Request) {
 	tags := []map[string]interface{}{}
 	for tagRows.Next() {
 		var tag struct {
-			ID    int     `json:"id"`
-			Name  string  `json:"name"`
-			PosX  float64 `json:"posX"`
-			PosY  float64 `json:"posY"`
+			ID   int     `json:"id"`
+			Name string  `json:"name"`
+			PosX float64 `json:"posX"`
+			PosY float64 `json:"posY"`
 		}
 		err := tagRows.Scan(&tag.ID, &tag.Name, &tag.PosX, &tag.PosY)
 		if err != nil {
 			continue
 		}
 		tags = append(tags, map[string]interface{}{
-			"id":    tag.ID,
-			"name":  tag.Name,
-			"posX":  tag.PosX,
-			"posY":  tag.PosY,
+			"id":   tag.ID,
+			"name": tag.Name,
+			"posX": tag.PosX,
+			"posY": tag.PosY,
 		})
 	}
 
@@ -1743,7 +1936,6 @@ func photoCommentsHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
-
 
 	// Check if photo exists
 	var exists bool
@@ -1878,7 +2070,6 @@ func photoTagsHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	// Check if photo exists
 	var exists bool
 	err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM photos WHERE id = $1)", id).Scan(&exists)
@@ -1903,20 +2094,20 @@ func photoTagsHandler(w http.ResponseWriter, r *http.Request) {
 	tags := []map[string]interface{}{}
 	for rows.Next() {
 		var tag struct {
-			ID    int     `json:"id"`
-			Name  string  `json:"name"`
-			PosX  float64 `json:"posX"`
-			PosY  float64 `json:"posY"`
+			ID   int     `json:"id"`
+			Name string  `json:"name"`
+			PosX float64 `json:"posX"`
+			PosY float64 `json:"posY"`
 		}
 		err := rows.Scan(&tag.ID, &tag.Name, &tag.PosX, &tag.PosY)
 		if err != nil {
 			continue
 		}
 		tags = append(tags, map[string]interface{}{
-			"id":    tag.ID,
-			"name":  tag.Name,
-			"posX":  tag.PosX,
-			"posY":  tag.PosY,
+			"id":   tag.ID,
+			"name": tag.Name,
+			"posX": tag.PosX,
+			"posY": tag.PosY,
 		})
 	}
 
@@ -1953,8 +2144,8 @@ func tagsHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		tags = append(tags, map[string]interface{}{
-			"id":         tag.ID,
-			"name":       tag.Name,
+			"id":          tag.ID,
+			"name":        tag.Name,
 			"photo_count": tag.PhotoCount,
 		})
 	}
@@ -2018,8 +2209,8 @@ func adminListTagsHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		tags = append(tags, map[string]interface{}{
-			"id":         tag.ID,
-			"name":       tag.Name,
+			"id":          tag.ID,
+			"name":        tag.Name,
 			"photo_count": tag.PhotoCount,
 		})
 	}
@@ -2142,7 +2333,6 @@ func photosByTagHandler(w http.ResponseWriter, r *http.Request) {
 	tagIdStr := vars["id"]
 	tagID, _ := strconv.Atoi(tagIdStr)
 
-
 	// Check if tag exists
 	var tagName string
 	err := db.QueryRow("SELECT name FROM tags WHERE id = $1", tagID).Scan(&tagName)
@@ -2170,36 +2360,36 @@ func photosByTagHandler(w http.ResponseWriter, r *http.Request) {
 	photos := []map[string]interface{}{}
 	for rows.Next() {
 		var photo struct {
-			ID            int       `json:"id"`
-			Filepath      string    `json:"filepath"`
-			Filename      string    `json:"filename"`
-			Collection    string    `json:"collection"`
-			FolderID      *int      `json:"folder_id"`
-			PhotoDate     *string   `json:"photo_date"`
-			DatePrecision *string   `json:"date_precision"`
-			DateSource    *string   `json:"date_source"`
-			Description   string    `json:"description"`
-			PosX          float64   `json:"posX"`
-			PosY          float64   `json:"posY"`
+			ID            int     `json:"id"`
+			Filepath      string  `json:"filepath"`
+			Filename      string  `json:"filename"`
+			Collection    string  `json:"collection"`
+			FolderID      *int    `json:"folder_id"`
+			PhotoDate     *string `json:"photo_date"`
+			DatePrecision *string `json:"date_precision"`
+			DateSource    *string `json:"date_source"`
+			Description   string  `json:"description"`
+			PosX          float64 `json:"posX"`
+			PosY          float64 `json:"posY"`
 		}
-		err := rows.Scan(&photo.ID, &photo.Filepath, &photo.Filename, &photo.Collection, 
+		err := rows.Scan(&photo.ID, &photo.Filepath, &photo.Filename, &photo.Collection,
 			&photo.FolderID, &photo.PhotoDate, &photo.DatePrecision, &photo.DateSource,
 			&photo.Description, &photo.PosX, &photo.PosY)
 		if err != nil {
 			continue
 		}
-		
+
 		photos = append(photos, map[string]interface{}{
-			"id":            photo.ID,
-			"filepath":      photo.Filepath,
-			"filename":      photo.Filename,
-			"collection":    photo.Collection,
-			"folder_id":     photo.FolderID,
-			"photo_date":    photo.PhotoDate,
+			"id":             photo.ID,
+			"filepath":       photo.Filepath,
+			"filename":       photo.Filename,
+			"collection":     photo.Collection,
+			"folder_id":      photo.FolderID,
+			"photo_date":     photo.PhotoDate,
 			"date_precision": photo.DatePrecision,
-			"date_source":   photo.DateSource,
-			"description":   photo.Description,
-			"content_url":   fmt.Sprintf("/api/photos/%d/content", photo.ID),
+			"date_source":    photo.DateSource,
+			"description":    photo.Description,
+			"content_url":    fmt.Sprintf("/api/photos/%d/content", photo.ID),
 			"tag_position": map[string]interface{}{
 				"x": photo.PosX,
 				"y": photo.PosY,
@@ -2231,7 +2421,7 @@ func addPhotoTagHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body
 	var req struct {
-		TagName string  `json:"tagName"`
+		TagName string   `json:"tagName"`
 		PosX    *float64 `json:"posX"`
 		PosY    *float64 `json:"posY"`
 	}
@@ -2263,7 +2453,6 @@ func addPhotoTagHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-
 	// Upsert tag
 	var tagID int
 	err := db.QueryRow("INSERT INTO tags (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id", tagName).Scan(&tagID)
@@ -2291,10 +2480,10 @@ func addPhotoTagHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"id":    tagID,
-		"name":  tagName,
-		"posX":  posX,
-		"posY":  posY,
+		"id":   tagID,
+		"name": tagName,
+		"posX": posX,
+		"posY": posY,
 	})
 }
 
@@ -2312,7 +2501,6 @@ func removePhotoTagHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
 
 	// Check if association exists
 	var exists bool
@@ -2345,7 +2533,6 @@ func scanHandler(w http.ResponseWriter, r *http.Request) {
 func foldersHandler(w http.ResponseWriter, r *http.Request) {
 	collectionType := r.URL.Query().Get("type")
 	parentID := r.URL.Query().Get("parent")
-
 
 	var rows *sql.Rows
 	var err error
@@ -2412,13 +2599,12 @@ func collectionHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	// Get folder info
 	var folder struct {
-		ID              int    `json:"id"`
-		Path            string `json:"path"`
-		Name            string `json:"name"`
-		CollectionType  string `json:"collection_type"`
+		ID             int    `json:"id"`
+		Path           string `json:"path"`
+		Name           string `json:"name"`
+		CollectionType string `json:"collection_type"`
 	}
 	err := db.QueryRow(`
 		SELECT id, path, name, collection_type
@@ -2434,14 +2620,14 @@ func collectionHandler(w http.ResponseWriter, r *http.Request) {
 	breadcrumbs := []map[string]interface{}{
 		{"id": 0, "name": "Collections", "path": ""},
 	}
-	
+
 	// Get the root collection for this folder
 	// The root collection is the first folder in the path hierarchy
 	// For example, /opt/mooview/scanned/2026/20260118-DadsDragRacing
 	// The root collection is "scanned" at /opt/mooview/scanned
 	currentPath := folder.Path
 	var pathParts []string
-	
+
 	// Split path into parts
 	for {
 		if currentPath == "/" || currentPath == "." {
@@ -2450,25 +2636,25 @@ func collectionHandler(w http.ResponseWriter, r *http.Request) {
 		pathParts = append([]string{filepath.Base(currentPath)}, pathParts...)
 		currentPath = filepath.Dir(currentPath)
 	}
-	
+
 	// Build breadcrumb path from root to current
 	// For /opt/mooview/scanned/2026/20260118-DadsDragRacing
 	// We want: Collections -> scanned -> 2026 -> 20260118-DadsDragRacing
 	// But we need to find the root collection first
 	// The root collection is the one in PHOTO_ROOTS (e.g., /opt/mooview/scanned)
 	// We need to find which folder in the path is a root collection
-	
+
 	// For now, let's just traverse up from the current folder and find all parent folders
 	// that exist in the database
 	currentPath = folder.Path
 	parentPaths := []map[string]interface{}{}
-	
+
 	for {
 		parentPath := filepath.Dir(currentPath)
 		if parentPath == "/" || parentPath == "." || parentPath == currentPath {
 			break
 		}
-		
+
 		var parentFolder struct {
 			ID   int    `json:"id"`
 			Name string `json:"name"`
@@ -2483,17 +2669,17 @@ func collectionHandler(w http.ResponseWriter, r *http.Request) {
 			// Parent folder not found
 			break
 		}
-		
+
 		parentPaths = append([]map[string]interface{}{
 			{"id": parentFolder.ID, "name": parentFolder.Name, "path": parentFolder.Path},
 		}, parentPaths...)
-		
+
 		currentPath = parentPath
 	}
-	
+
 	// Add parent paths to breadcrumbs
 	breadcrumbs = append(breadcrumbs, parentPaths...)
-	
+
 	// Add current folder at the end
 	breadcrumbs = append(breadcrumbs, map[string]interface{}{
 		"id":   folder.ID,
@@ -2563,10 +2749,10 @@ func collectionHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"folder":       folder,
-		"directories":  directories,
-		"photos":       photos,
-		"breadcrumbs":  breadcrumbs,
+		"folder":      folder,
+		"directories": directories,
+		"photos":      photos,
+		"breadcrumbs": breadcrumbs,
 	})
 }
 
@@ -2611,8 +2797,7 @@ func adminCreateUserHandler(w http.ResponseWriter, r *http.Request) {
 		Password  *string `json:"password"` // Pointer to distinguish empty string from null
 		IsAdmin   bool    `json:"is_admin"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -2623,11 +2808,10 @@ func adminCreateUserHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If password is provided, validate it
-	if req.Password != nil && len(*req.Password) < 6 {
-		http.Error(w, "Password must be at least 6 characters", http.StatusBadRequest)
+	if req.Password != nil && len(*req.Password) < minPasswordLength {
+		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 		return
 	}
-
 
 	// Determine role
 	role := "user"
@@ -2637,7 +2821,7 @@ func adminCreateUserHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Create the user
 	fullName := req.FirstName + " " + req.LastName
-	
+
 	// If password is provided, hash it and create user with password
 	// If password is empty/null, create user without password (will need reset link)
 	var hashedPassword interface{} = nil
@@ -2680,12 +2864,8 @@ func adminCreateUserHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Store reset token (expires in 24 hours)
-		_, err = db.Exec(`
-			INSERT INTO password_resets (user_id, token, expires_at)
-			VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '24 hours')
-		`, userID, resetToken)
-		if err != nil {
+		// Store only the token's digest (expires in 24 hours)
+		if err := storeResetToken(userID, resetToken); err != nil {
 			http.Error(w, "Failed to store reset token", http.StatusInternalServerError)
 			return
 		}
@@ -2729,7 +2909,6 @@ func adminUserApproveHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	_, err = db.Exec("UPDATE users SET approved = TRUE WHERE id = $1", id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2749,16 +2928,14 @@ func adminUserChangePasswordHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NewPassword string `json:"newPassword"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid input", http.StatusBadRequest)
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
-	if len(req.NewPassword) < 6 {
-		http.Error(w, "Password must be at least 6 characters", http.StatusBadRequest)
+	if len(req.NewPassword) < minPasswordLength {
+		http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 		return
 	}
-
 
 	// Hash the new password
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
@@ -2830,7 +3007,6 @@ func adminProposedEditReviewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-
 	// Get the proposed edit
 	var photoID int
 	var field, proposedValue string
@@ -2875,7 +3051,6 @@ func adminUserToggleAdminHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	// Get current role
 	var currentRole string
 	err = db.QueryRow("SELECT role FROM users WHERE id = $1", id).Scan(&currentRole)
@@ -2907,7 +3082,6 @@ func adminUserDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
-
 
 	// Check if user exists
 	var exists bool
@@ -2959,7 +3133,6 @@ func adminUserResetPasswordHandler(w http.ResponseWriter, r *http.Request) {
 	idStr := vars["id"]
 	id, _ := strconv.Atoi(idStr)
 
-
 	// Get user details
 	var email, name string
 	err = db.QueryRow("SELECT email, name FROM users WHERE id = $1", id).Scan(&email, &name)
@@ -2975,12 +3148,8 @@ func adminUserResetPasswordHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Store reset token (expires in 24 hours)
-	_, err = db.Exec(`
-		INSERT INTO password_resets (user_id, token, expires_at)
-		VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '24 hours')
-	`, id, resetToken)
-	if err != nil {
+	// Store only the token's digest (expires in 24 hours)
+	if err := storeResetToken(id, resetToken); err != nil {
 		http.Error(w, "Failed to store reset token", http.StatusInternalServerError)
 		return
 	}
@@ -3055,7 +3224,6 @@ func adminPhotoDateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-
 	// Update the photo date and precision
 	_, err = db.Exec(`
 		UPDATE photos 
@@ -3084,7 +3252,6 @@ func adminPhotoDescriptionHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid input", http.StatusBadRequest)
 		return
 	}
-
 
 	// Update the photo description
 	_, err = db.Exec(`
@@ -3156,7 +3323,6 @@ func adminAccountRequestReviewHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-
 	// Get the account request details
 	var email, name string
 	err = db.QueryRow("SELECT email, name FROM account_requests WHERE id = $1", id).Scan(&email, &name)
@@ -3192,12 +3358,8 @@ func adminAccountRequestReviewHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Store reset token (expires in 24 hours)
-		_, err = db.Exec(`
-			INSERT INTO password_resets (user_id, token, expires_at)
-			VALUES ($1, $2, CURRENT_TIMESTAMP + INTERVAL '24 hours')
-		`, userID, resetToken)
-		if err != nil {
+		// Store only the token's digest (expires in 24 hours)
+		if err := storeResetToken(userID, resetToken); err != nil {
 			http.Error(w, "Failed to store reset token", http.StatusInternalServerError)
 			return
 		}
@@ -3273,8 +3435,7 @@ func passwordResetHandler(w http.ResponseWriter, r *http.Request) {
 			Token    string `json:"token"`
 			Password string `json:"password"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid input", http.StatusBadRequest)
+		if !decodeJSONBody(w, r, &req) {
 			return
 		}
 
@@ -3283,18 +3444,19 @@ func passwordResetHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if len(req.Password) < 6 {
-			http.Error(w, "Password must be at least 6 characters", http.StatusBadRequest)
+		if len(req.Password) < minPasswordLength {
+			http.Error(w, fmt.Sprintf("Password must be at least %d characters", minPasswordLength), http.StatusBadRequest)
 			return
 		}
 
-
-		// Verify token and check expiration
+		// Verify token (by digest) and check expiration. Tokens issued
+		// before hashed storage was introduced no longer match.
+		hashedToken := hashResetToken(req.Token)
 		var userID int
 		err = db.QueryRow(`
-			SELECT user_id FROM password_resets 
+			SELECT user_id FROM password_resets
 			WHERE token = $1 AND expires_at > CURRENT_TIMESTAMP
-		`, req.Token).Scan(&userID)
+		`, hashedToken).Scan(&userID)
 		if err != nil {
 			http.Error(w, "Invalid or expired reset token", http.StatusUnauthorized)
 			return
@@ -3315,7 +3477,7 @@ func passwordResetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Delete the used reset token
-		_, err = db.Exec("DELETE FROM password_resets WHERE token = $1", req.Token)
+		_, err = db.Exec("DELETE FROM password_resets WHERE token = $1", hashedToken)
 		if err != nil {
 			log.Printf("Failed to delete reset token: %v", err)
 		}

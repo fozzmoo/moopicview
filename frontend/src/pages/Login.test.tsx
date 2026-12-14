@@ -8,6 +8,7 @@ import { AuthProvider } from '../hooks/useAuth'
 // Mock api module
 vi.mock('@/lib/api', () => ({
   default: {
+    get: vi.fn(),
     post: vi.fn(),
   },
 }))
@@ -15,11 +16,15 @@ vi.mock('@/lib/api', () => ({
 // Import after mocking
 import api from '@/lib/api'
 const mockedApi = api as unknown as typeof api & {
+  get: ReturnType<typeof vi.fn>
   post: ReturnType<typeof vi.fn>
 }
 
 describe('Login', () => {
-  it('renders login form with tabs', () => {
+  it('renders login form with tabs', async () => {
+    // AuthProvider probes /api/auth/me on mount; signed-out => reject.
+    mockedApi.get.mockRejectedValueOnce(new Error('401'))
+
     render(
       <BrowserRouter>
         <AuthProvider>
@@ -27,6 +32,9 @@ describe('Login', () => {
         </AuthProvider>
       </BrowserRouter>
     )
+
+    // Provider renders children only after the session probe settles.
+    expect(await screen.findByLabelText(/email/i)).toBeInTheDocument()
 
     // Check for tab buttons (there are two: "Sign In" and "Request Access")
     // We use getAllByRole to get both buttons
@@ -43,6 +51,7 @@ describe('Login', () => {
   })
 
   it('shows error message on invalid credentials', async () => {
+    mockedApi.get.mockRejectedValueOnce(new Error('401'))
     mockedApi.post.mockRejectedValueOnce({
       response: { status: 401, data: 'Invalid credentials' }
     })
@@ -55,7 +64,7 @@ describe('Login', () => {
       </BrowserRouter>
     )
 
-    const emailInput = screen.getByLabelText(/email/i)
+    const emailInput = await screen.findByLabelText(/email/i)
     const passwordInput = screen.getByLabelText(/password/i)
     // Find the submit button (there are multiple buttons with "Sign In" text)
     const buttons = screen.getAllByRole('button')
@@ -72,8 +81,13 @@ describe('Login', () => {
   })
 
   it('submits form with valid credentials', async () => {
+    // Mount probe (signed out), login POST (cookie set by server), /me probe.
+    mockedApi.get.mockRejectedValueOnce(new Error('401'))
     mockedApi.post.mockResolvedValueOnce({
-      data: { token: 'fake-jwt-token' }
+      data: { status: 'logged in' }
+    })
+    mockedApi.get.mockResolvedValueOnce({
+      data: { email: 'test@example.com', role: 'user' }
     })
 
     render(
@@ -84,7 +98,7 @@ describe('Login', () => {
       </BrowserRouter>
     )
 
-    const emailInput = screen.getByLabelText(/email/i)
+    const emailInput = await screen.findByLabelText(/email/i)
     const passwordInput = screen.getByLabelText(/password/i)
     // Find the submit button (there are multiple buttons with "Sign In" text)
     const buttons = screen.getAllByRole('button')

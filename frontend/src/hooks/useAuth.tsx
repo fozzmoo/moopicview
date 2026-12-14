@@ -1,72 +1,66 @@
 import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
 import api from '@/lib/api';
 
+export interface AuthUser {
+  id: number;
+  email: string;
+  name?: string;
+  role: string;
+  approved?: boolean;
+}
+
 interface AuthContextType {
   isAuthenticated: boolean;
-  user: any | null;
+  user: AuthUser | null;
   login: (email: string, password: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const token = localStorage.getItem('token');
-    if (token) {
-      try {
-        // Decode JWT payload (base64url encoded)
-        const payload = token.split('.')[1];
-        const decodedJson = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
-        const decoded = JSON.parse(decodedJson);
-        
+    let cancelled = false;
+    // Drop any token a previous build stored in localStorage; sessions are
+    // cookie-only now and JS must never hold the credential.
+    localStorage.removeItem('token');
+    api.get<AuthUser>('/api/auth/me')
+      .then((res) => {
+        if (cancelled) return;
+        setUser(res.data);
         setIsAuthenticated(true);
-        setUser({ 
-          email: decoded.email, 
-          role: decoded.role 
-        });
-      } catch (error) {
-        console.error("Failed to decode token:", error);
-        localStorage.removeItem('token');
-        setIsAuthenticated(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
         setUser(null);
-      }
-    }
-    setLoading(false);
+        setIsAuthenticated(false);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const login = async (email: string, password: string) => {
-    const res = await api.post('/api/auth/login', { email, password });
-    const token = res.data.token;
-    localStorage.setItem('token', token);
+    await api.post('/api/auth/login', { email, password });
+    const res = await api.get<AuthUser>('/api/auth/me');
+    setUser(res.data);
     setIsAuthenticated(true);
-    
-    // Decode the new token to get user details
-    try {
-      const payload = token.split('.')[1];
-      const decodedJson = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
-      const decoded = JSON.parse(decodedJson);
-      setUser({ 
-        email: decoded.email, 
-        role: decoded.role 
-      });
-    } catch (error) {
-      console.error("Failed to decode login token:", error);
-      setUser({ email, role: 'user' }); // Fallback
-    }
   };
 
   const logout = async () => {
     try {
       await api.post('/api/auth/logout');
     } catch {
-      // Ignore errors - clear locally regardless
+      // Ignore errors - clear locally regardless; the cookie may already
+      // be expired, and the server treats logout as idempotent.
     }
-    localStorage.removeItem('token');
     setIsAuthenticated(false);
     setUser(null);
   };

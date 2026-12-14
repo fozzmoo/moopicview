@@ -90,8 +90,8 @@ export default function AdminDashboard() {
       return;
     }
 
-    if (newPassword.length < 6) {
-      setPasswordError('Password must be at least 6 characters');
+    if (newPassword.length < 12) {
+      setPasswordError('Password must be at least 12 characters');
       return;
     }
 
@@ -142,8 +142,8 @@ export default function AdminDashboard() {
     }
     
     if (!passwordEmpty && !confirmPasswordEmpty) {
-      if (newUser.password.length < 6) {
-        setCreateUserError('Password must be at least 6 characters');
+      if (newUser.password.length < 12) {
+        setCreateUserError('Password must be at least 12 characters');
         return;
       }
       if (newUser.password !== newUser.confirmPassword) {

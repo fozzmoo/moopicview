@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { Link } from 'react-router-dom';
-import axios from 'axios';
+import api from '@/lib/api';
 import { Save, LogOut, ArrowLeft } from 'lucide-react';
 
 export default function Account() {
@@ -16,12 +16,10 @@ export default function Account() {
     setIsLoading(true);
     setMessage('');
     try {
-      const token = localStorage.getItem('token');
-      await axios.post('/api/auth/change-password', {
+      // Session cookie authenticates the request; no token header needed.
+      await api.post('/api/auth/change-password', {
         oldPassword,
         newPassword,
-      }, {
-        headers: { Authorization: `Bearer ${token}` },
       });
       setMessage('Password updated successfully.');
       setOldPassword('');
@@ -67,8 +65,10 @@ export default function Account() {
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-4 py-3 text-white"
+                minLength={12}
                 required
               />
+              <p className="text-xs text-zinc-500 mt-1">At least 12 characters.</p>
             </div>
             <button
               type="submit"
