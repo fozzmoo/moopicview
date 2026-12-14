@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import api from '@/lib/api';
-import { Calendar, Folder as FolderIcon, MapPin, Download, Copy, ChevronLeft, ChevronRight, Edit2, Tag, Maximize2, Minimize2, ZoomIn, ZoomOut, RotateCcw, Plus, X } from 'lucide-react';
+import { Calendar, Folder as FolderIcon, MapPin, Download, Copy, Check, ChevronLeft, ChevronRight, Edit2, Tag, Maximize2, Minimize2, ZoomIn, ZoomOut, RotateCcw, Plus, X } from 'lucide-react';
+import { buildClipboardBlob, scaledSize } from '@/lib/clipboard';
 import { Navbar } from '../components/navbar';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -17,6 +18,58 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+
+interface ScalableImage {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  close?: () => void;
+}
+
+// Generous load timeout: full-size originals over the internet can take
+// far longer than the old 3s. On expiry the caller falls back to fetch.
+const IMAGE_LOAD_TIMEOUT_MS = 15000;
+
+function loadImageElement(src: string): Promise<ScalableImage> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timeout = setTimeout(() => reject(new Error('Image load timeout')), IMAGE_LOAD_TIMEOUT_MS);
+    img.onload = () => {
+      clearTimeout(timeout);
+      resolve({ source: img, width: img.naturalWidth, height: img.naturalHeight });
+    };
+    img.onerror = () => {
+      clearTimeout(timeout);
+      reject(new Error('Image load failed'));
+    };
+    img.src = src;
+  });
+}
+
+async function fetchImageBitmap(src: string): Promise<ScalableImage> {
+  const response = await fetch(src);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch image: ${response.status}`);
+  }
+  const bitmap = await createImageBitmap(await response.blob());
+  return { source: bitmap, width: bitmap.width, height: bitmap.height, close: () => bitmap.close() };
+}
+
+async function encodeScaledPng(image: ScalableImage, maxEdge: number): Promise<Blob> {
+  const { width, height } = scaledSize(image.width, image.height, maxEdge);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvas 2D context unavailable');
+  }
+  ctx.drawImage(image.source, 0, 0, width, height);
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('PNG encode failed'))), 'image/png');
+  });
+}
 
 export default function PhotoView() {
   const { id } = useParams();
@@ -43,6 +96,8 @@ export default function PhotoView() {
   const [isDragging, setIsDragging] = useState(false);
   const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
   const [hoveredTagId, setHoveredTagId] = useState<number | null>(null);
+  const [isCopying, setIsCopying] = useState(false);
+  const [justCopied, setJustCopied] = useState(false);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -80,37 +135,33 @@ export default function PhotoView() {
     }
   };
 
+  // Copy gives the clipboard a scaled-down PNG (<=2048px longest edge,
+  // stepped down to fit a byte budget) — pasting into chat/email/docs,
+  // not the full-resolution original, which browsers and target apps
+  // routinely reject. The blob is transient: it lives only in memory
+  // until the clipboard write completes. (Download still fetches the
+  // original.) PNG is the only image type the async clipboard accepts
+  // consistently across browsers.
   const handleCopyToClipboard = async () => {
+    if (isCopying) return;
+    setIsCopying(true);
+    let image: ScalableImage | undefined;
     try {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.src = photo.content_url;
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Image load timeout')), 3000);
-        img.onload = () => { clearTimeout(timeout); resolve(); };
-        img.onerror = () => { clearTimeout(timeout); reject(new Error('Image load failed')); };
-      });
-      const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext('2d')!;
-      ctx.drawImage(img, 0, 0);
-      const blob = await new Promise<Blob>((resolve) => canvas.toBlob((b) => resolve(b!), 'image/png'));
-      await navigator.clipboard.write([
-        new ClipboardItem({ 'image/png': blob })
-      ]);
-    } catch (error) {
-      // Fallback: try fetch-based approach
       try {
-        const response = await fetch(photo.content_url);
-        const blob = await response.blob();
-        const type = blob.type || 'image/jpeg';
-        const item = new ClipboardItem({ [type]: blob });
-        await navigator.clipboard.write([item]);
-      } catch (fallbackError) {
-        console.error('Copy failed:', error);
-        alert('Failed to copy image to clipboard');
+        image = await loadImageElement(photo.content_url);
+      } catch {
+        image = await fetchImageBitmap(photo.content_url);
       }
+      const blob = await buildClipboardBlob((maxEdge) => encodeScaledPng(image!, maxEdge));
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      setJustCopied(true);
+      window.setTimeout(() => setJustCopied(false), 2000);
+    } catch (error) {
+      console.error('Copy failed:', error);
+      alert('Failed to copy image to clipboard');
+    } finally {
+      image?.close?.();
+      setIsCopying(false);
     }
   };
 
@@ -861,9 +912,9 @@ export default function PhotoView() {
                       <Download className="mr-2 h-4 w-4" />
                       Download
                     </Button>
-                    <Button variant="outline" className="w-full justify-start" onClick={handleCopyToClipboard}>
-                      <Copy className="mr-2 h-4 w-4" />
-                      Copy
+                    <Button variant="outline" className="w-full justify-start" onClick={handleCopyToClipboard} disabled={isCopying}>
+                      {justCopied ? <Check className="mr-2 h-4 w-4" /> : <Copy className="mr-2 h-4 w-4" />}
+                      {isCopying ? 'Copying\u2026' : justCopied ? 'Copied!' : 'Copy'}
                     </Button>
                   </div>
                  </CardContent>

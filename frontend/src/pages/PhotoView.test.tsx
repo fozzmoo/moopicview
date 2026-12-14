@@ -28,6 +28,86 @@ const mockedApi = api as unknown as typeof api & {
   delete: ReturnType<typeof vi.fn>
 }
 
+function mockPhotoResponse() {
+  mockedApi.get.mockResolvedValueOnce({
+    data: {
+      photo: {
+        id: 1,
+        filename: 'test-photo.jpg',
+        folder_id: 1,
+        folder_name: 'Test Folder',
+        photo_date: '2023-01-15',
+        description: 'Test description',
+        content_url: '/api/photos/1/content',
+        collection: 'digital',
+        prev_photo_id: null,
+        next_photo_id: 2
+      },
+      breadcrumbs: [
+        { id: 0, name: 'Collections', path: '' },
+        { id: 1, name: 'Test Folder', path: '/test/path' }
+      ]
+    }
+  })
+}
+
+function renderPhotoView() {
+  return render(
+    <MemoryRouter initialEntries={['/photo/1']}>
+      <Routes>
+        <Route path="/photo/:id" element={<PhotoView />} />
+      </Routes>
+    </MemoryRouter>
+  )
+}
+
+// JSDOM has no canvas codec: stub getContext/toBlob and record the width
+// the component asked the canvas to render at, per encode attempt.
+function mockCanvasPngEncode() {
+  const widths: number[] = []
+  const proto = HTMLCanvasElement.prototype as unknown as Record<string, unknown>
+  proto.getContext = () => ({ drawImage: vi.fn() })
+  proto.toBlob = function (this: HTMLCanvasElement, cb: (b: Blob | null) => void) {
+    widths.push(this.width)
+    cb(new Blob(['png'], { type: 'image/png' }))
+  }
+  return widths
+}
+
+function stubImageElement(loads: boolean) {
+  vi.stubGlobal('Image', class {
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    crossOrigin: string | null = null
+    naturalWidth = 6000
+    naturalHeight = 4000
+    #src = ''
+    set src(value: string) {
+      this.#src = value
+      queueMicrotask(() => {
+        if (loads) this.onload?.()
+        else this.onerror?.()
+      })
+    }
+    get src() {
+      return this.#src
+    }
+  })
+}
+
+function stubClipboard() {
+  const mockWrite = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('ClipboardItem', class {
+    constructor(public data: Record<string, Blob>) {}
+  })
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { write: mockWrite },
+    writable: true,
+    configurable: true,
+  })
+  return mockWrite
+}
+
 describe('PhotoView', () => {
   it('renders photo details', async () => {
     mockedApi.get.mockResolvedValueOnce({
@@ -684,66 +764,70 @@ describe('PhotoView', () => {
     expect(copyButton).toBeInTheDocument()
   })
 
-  it('calls fetch as fallback for copy to clipboard', async () => {
-    mockedApi.get.mockResolvedValueOnce({
-      data: {
-        photo: {
-          id: 1,
-          filename: 'test-photo.jpg',
-          folder_id: 1,
-          folder_name: 'Test Folder',
-          photo_date: '2023-01-15',
-          description: 'Test description',
-          content_url: '/api/photos/1/content',
-          collection: 'digital',
-          prev_photo_id: null,
-          next_photo_id: 2
-        },
-        breadcrumbs: [
-          { id: 0, name: 'Collections', path: '' },
-          { id: 1, name: 'Test Folder', path: '/test/path' }
-        ]
-      }
-    })
-
-    // Mock fetch to return a blob
-    const mockBlob = new Blob(['test'], { type: 'image/jpeg' })
+  it('copies a scaled-down PNG (not the full-resolution original)', async () => {
+    mockPhotoResponse()
+    stubImageElement(true)
+    const canvasWidths = mockCanvasPngEncode()
+    const mockWrite = stubClipboard()
     window.fetch = vi.fn().mockResolvedValue({
-      blob: vi.fn().mockResolvedValue(mockBlob),
+      blob: vi.fn().mockResolvedValue(new Blob(['jpeg'], { type: 'image/jpeg' })),
     })
 
-    // Mock ClipboardItem and navigator.clipboard.write
-    const mockWrite = vi.fn().mockResolvedValue(undefined)
-    vi.stubGlobal('ClipboardItem', class {
-      constructor(public data: Record<string, Blob>) {}
-    })
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { write: mockWrite },
-      writable: true,
-      configurable: true,
-    })
-
-    render(
-      <MemoryRouter initialEntries={['/photo/1']}>
-        <Routes>
-          <Route path="/photo/:id" element={<PhotoView />} />
-        </Routes>
-      </MemoryRouter>
-    )
+    renderPhotoView()
 
     await waitFor(() => {
       expect(screen.getByText(/test-photo.jpg/i)).toBeInTheDocument()
     })
 
-    const copyButton = screen.getByRole('button', { name: /copy/i })
-    fireEvent.click(copyButton)
+    fireEvent.click(screen.getByRole('button', { name: /copy/i }))
 
-    // The canvas approach will fail in JSDOM (Image.onload never fires),
-    // so it should fall back to the fetch-based approach
+    await waitFor(() => expect(mockWrite).toHaveBeenCalled())
+    // 6000x4000 original must be capped at a 2048px longest edge.
+    expect(canvasWidths[0]).toBe(2048)
+    const item = mockWrite.mock.calls[0][0][0] as { data: Record<string, Blob> }
+    expect(Object.keys(item.data)).toEqual(['image/png'])
+    expect(item.data['image/png'].type).toBe('image/png')
+    // Primary path decodes the (browser-cached) image; no extra fetch.
+    expect(window.fetch).not.toHaveBeenCalled()
+
+    vi.unstubAllGlobals()
+  })
+
+  it('falls back to a scaled fetch-based encode when image load fails', async () => {
+    mockPhotoResponse()
+    stubImageElement(false)
+    const canvasWidths = mockCanvasPngEncode()
+    const mockWrite = stubClipboard()
+
+    window.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      blob: vi.fn().mockResolvedValue(new Blob(['jpeg'], { type: 'image/jpeg' })),
+    })
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 6000,
+      height: 4000,
+      close: () => {},
+    }))
+
+    renderPhotoView()
+
+    await waitFor(() => {
+      expect(screen.getByText(/test-photo.jpg/i)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /copy/i }))
+
+    // Image load fails -> fetch the bytes, decode, scale, encode PNG.
+    // (The old fallback handed the raw full-size JPEG to the clipboard,
+    // which browsers and target apps routinely reject.)
     await waitFor(() => {
       expect(window.fetch).toHaveBeenCalledWith('/api/photos/1/content')
       expect(mockWrite).toHaveBeenCalled()
     }, { timeout: 5000 })
+    expect(canvasWidths[0]).toBeLessThanOrEqual(2048)
+    const item = mockWrite.mock.calls[0][0][0] as { data: Record<string, Blob> }
+    expect(Object.keys(item.data)).toEqual(['image/png'])
 
     vi.unstubAllGlobals()
   })
